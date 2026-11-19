@@ -116,7 +116,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         binding("v", "Highlight text"),
         binding("y", "URL or selection markdown"),
         binding("H", "Annotations (n, e, c, d)"),
-        binding("L", "Links (Enter opens)"),
+        binding("L", "Links (Enter opens, Ctrl+S saves)"),
         binding("o", "Open in browser"),
         binding("r", "Retry article"),
         binding("Esc", "Clear search, then back"),
@@ -456,7 +456,7 @@ fn draw_links(frame: &mut Frame, area: Rect, modal: &LinksModal) {
                 .add_modifier(Modifier::BOLD),
         )))
         .title_bottom(Line::from(Span::styled(
-            " type to filter · ↑/↓ select · Enter open · Esc close ",
+            " type to filter · ↑/↓ select · Enter open · Ctrl+s save · Esc close ",
             Style::new().fg(theme::faint()),
         )));
     let inner = block.inner(popup);

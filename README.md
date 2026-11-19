@@ -370,15 +370,15 @@ progress or archive status.
 | `v` | Start a highlight selection |
 | `y` | Copy the bookmark URL; in selection mode, copy the Markdown selection |
 | `H` | Annotations (view, add, edit, delete) |
-| `L` | Links in the article (search, then open in a browser) |
+| `L` | Links in the article (search, open or save) |
 | `o` | Open in browser |
 | `r` | Retry loading the article |
 | `Esc` | Clear the article search, then return to the list |
 | `q` | Return to the list |
 
 `L` opens every link in the article; type to filter, `↑`/`↓` select, and
-`Enter` opens the link in your browser. The list starts on the link closest to
-your reading position.
+`Enter` opens the link in your browser or `Ctrl+S` saves it to Readeck as a new
+bookmark. The list starts on the link closest to your reading position.
 
 While speed reading, `Space` pauses or resumes, `h`/`l` (or `←`/`→`) step one
 word and pause, `+` / `-` change the pace by 25 words per minute, and `s` or

@@ -2033,6 +2033,16 @@ impl App {
                     KeyCode::PageUp => {
                         links.selected = links.selected.saturating_sub(10);
                     }
+                    KeyCode::Char('s')
+                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        if let Some(href) =
+                            links.selected_link().map(|link| link.href.clone())
+                        {
+                            close = true;
+                            self.create_bookmark(&href);
+                        }
+                    }
                     _ => {
                         if links.filter.handle_edit_key(&key) {
                             links.selected = 0;
@@ -7993,6 +8003,59 @@ let y = 2;</code></pre>"#,
                 crate::ui::theme::accent_alt()
             );
         }
+    }
+
+    #[test]
+    fn links_modal_saves_with_ctrl_s() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::with_cache(
+            Config::default(),
+            PathBuf::from("/tmp/eckly-test"),
+            tx,
+            None,
+            true,
+        );
+        app.screen = Screen::Main;
+
+        let mut reader = Reader::new(
+            Bookmark {
+                id: "b1".into(),
+                url: "https://example.com/".into(),
+                title: Some("Article".into()),
+                has_article: true,
+                ..Default::default()
+            },
+            false,
+            0,
+            false,
+        );
+        reader.set_article(parse_article(
+            "<p>See <a href=\"https://example.com/guide\">the guide</a></p>",
+        ));
+        app.reader = Some(reader);
+        app.open_links();
+
+        // Plain letters go to the filter, not to the save action.
+        for ch in "gu".chars() {
+            app.handle_modal_key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            ));
+        }
+        let Modal::Links(links) = app.modal.as_ref().unwrap() else {
+            panic!("links modal expected");
+        };
+        assert_eq!(links.filter.value, "gu");
+        assert_eq!(links.visible().len(), 1);
+
+        app.handle_modal_key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(app.modal.is_none());
+        let toast = app.toast.as_ref().expect("a toast is shown");
+        assert_eq!(toast.kind, ToastKind::Error);
+        assert!(toast.text.contains("connection"));
     }
 
     #[test]
