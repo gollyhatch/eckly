@@ -7,8 +7,8 @@ use ratatui::widgets::{
 };
 
 use crate::app::{
-    AnnotationsModal, App, ConfirmModal, InputKind, InputModal, Modal,
-    ThemePicker,
+    AnnotationsModal, App, ConfirmModal, InputKind, InputModal, LinksModal,
+    Modal, ThemePicker,
 };
 
 use super::theme;
@@ -26,6 +26,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
         Some(Modal::Annotations(annotations)) => {
             draw_annotations(frame, frame.area(), app, annotations)
         }
+        Some(Modal::Links(links)) => draw_links(frame, frame.area(), links),
         None => {}
     }
 }
@@ -115,6 +116,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         binding("v", "Highlight text"),
         binding("y", "URL or selection markdown"),
         binding("H", "Annotations (n, e, c, d)"),
+        binding("L", "Links (Enter opens)"),
         binding("o", "Open in browser"),
         binding("r", "Retry article"),
         binding("Esc", "Clear search, then back"),
@@ -429,6 +431,102 @@ fn draw_annotations(
         )
         .highlight_symbol("› ");
     frame.render_stateful_widget(list, inner, &mut state);
+}
+
+fn draw_links(frame: &mut Frame, area: Rect, modal: &LinksModal) {
+    let width = area.width.saturating_sub(4).min(96);
+    let max_height = area.height.saturating_sub(4).min(26) as usize;
+    let height = (modal.links.len() * 2 + 5).min(max_height).max(8) as u16;
+    let popup = centered_rect(area, width, height);
+    frame.render_widget(Clear, popup);
+
+    let visible = modal.visible();
+    let title = if modal.filter.value.trim().is_empty() {
+        format!(" Links ({}) ", modal.links.len())
+    } else {
+        format!(" Links ({}/{}) ", visible.len(), modal.links.len())
+    };
+    let block = Block::bordered()
+        .border_style(Style::new().fg(theme::accent()))
+        .style(Style::new().bg(theme::bg_base()))
+        .title(Line::from(Span::styled(
+            title,
+            Style::new()
+                .fg(theme::accent())
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            " type to filter · ↑/↓ select · Enter open · Esc close ",
+            Style::new().fg(theme::faint()),
+        )));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [filter_area, list_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
+            .areas(inner);
+
+    let prompt = " / ";
+    let filter_width =
+        filter_area.width.saturating_sub(prompt.len() as u16) as usize;
+    let visible_input = modal.filter.visible(filter_width);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(prompt, Style::new().fg(theme::accent())),
+            Span::styled(visible_input.text, Style::new().fg(theme::text())),
+        ]))
+        .style(Style::new().bg(theme::bg_selected())),
+        filter_area,
+    );
+    frame.set_cursor_position((
+        filter_area.x + prompt.len() as u16 + visible_input.cursor_column,
+        filter_area.y,
+    ));
+
+    if visible.is_empty() {
+        let message = if modal.links.is_empty() {
+            "No links in this bookmark"
+        } else {
+            "No links match the filter"
+        };
+        let y = list_area.y + list_area.height / 2;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                message,
+                Style::new().fg(theme::dim()),
+            )))
+            .alignment(Alignment::Center),
+            Rect::new(list_area.x, y, list_area.width, 1),
+        );
+        return;
+    }
+
+    let text_width = list_area.width.saturating_sub(3) as usize;
+    let items: Vec<ListItem> = visible
+        .iter()
+        .map(|link| {
+            ListItem::new(vec![
+                Line::from(Span::styled(
+                    super::truncate_width(&link.text, text_width),
+                    Style::new().fg(theme::text()),
+                )),
+                Line::from(Span::styled(
+                    super::truncate_width(&link.href, text_width),
+                    Style::new().fg(theme::dim()),
+                )),
+            ])
+        })
+        .collect();
+    let mut state = ListState::default();
+    state.select(Some(modal.selected.min(visible.len() - 1)));
+    let list = List::new(items)
+        .highlight_style(
+            Style::new()
+                .bg(theme::bg_selected())
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("› ");
+    frame.render_stateful_widget(list, list_area, &mut state);
 }
 
 fn draw_theme_picker(frame: &mut Frame, area: Rect, picker: &ThemePicker) {

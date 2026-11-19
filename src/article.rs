@@ -54,6 +54,8 @@ pub struct Article {
     pub sources: Vec<Option<Source>>,
     /// Markdown source offsets for each block when parsed from Markdown.
     pub markdown_sources: Vec<Option<MarkdownSource>>,
+    /// Links found in the article, in reading order.
+    pub links: Vec<ArticleLink>,
 }
 
 /// Maps a rendered block's characters back to the Markdown source.
@@ -63,6 +65,19 @@ pub struct MarkdownSource {
     pub start: usize,
     /// Byte offset in the Markdown source for each character of the block text.
     pub offsets: Vec<usize>,
+}
+
+/// A link in the article text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleLink {
+    /// Index of the block that contains the link.
+    pub block: usize,
+    /// Character offset of the link text in the block text.
+    pub offset: usize,
+    /// Visible link text.
+    pub text: String,
+    /// Target as written in the article; it may be relative.
+    pub href: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +267,7 @@ impl Article {
             images: HashMap::new(),
             sources,
             markdown_sources: Vec::new(),
+            links: Vec::new(),
         }
     }
 }
@@ -415,12 +431,93 @@ pub fn parse_article(html: &str) -> Article {
             })
         })
         .collect();
+    let links = collect_article_links(&collector);
     Article {
         blocks: collector.blocks,
         images: collector.images,
         sources,
         markdown_sources: Vec::new(),
+        links,
     }
+}
+
+/// Attach each pending link to the block that holds its text, keeping the
+/// reading order and the offset of the link text.
+fn collect_article_links(collector: &Collector<'_>) -> Vec<ArticleLink> {
+    let mut pending: Vec<Option<&PendingLink>> =
+        collector.links.iter().map(Some).collect();
+    let mut links = Vec::new();
+    for (index, block) in collector.blocks.iter().enumerate() {
+        let Some(path) = collector
+            .block_sources
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|source| collector.sources[source].path.as_str())
+        else {
+            continue;
+        };
+        let chars: Vec<char> = block.text.chars().collect();
+        let mut cursor = 0;
+        for slot in &mut pending {
+            let Some(link) = slot else {
+                continue;
+            };
+            if link.path.as_deref() != Some(path) {
+                continue;
+            }
+            if let Some(offset) = find_text(&chars, &link.text, cursor) {
+                links.push(ArticleLink {
+                    block: index,
+                    offset,
+                    text: link.text.clone(),
+                    href: link.href.clone(),
+                });
+                cursor = offset + link.text.chars().count();
+                *slot = None;
+            }
+        }
+    }
+    links
+}
+
+fn find_text(haystack: &[char], needle: &str, from: usize) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (from..=haystack.len() - needle.len())
+        .find(|&start| haystack[start..start + needle.len()] == needle[..])
+}
+
+fn block_path(
+    root: NodeRef<'_, Node>,
+    node: NodeRef<'_, Node>,
+) -> Option<String> {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        if let Some(element) = parent.value().as_element() {
+            if is_source_block(element.name()) {
+                return selector_for(root, parent);
+            }
+        }
+        current = parent;
+    }
+    None
+}
+
+fn is_source_block(name: &str) -> bool {
+    matches!(
+        name,
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "li"
+            | "blockquote"
+            | "figcaption"
+    ) || is_block(name)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -447,6 +544,12 @@ impl Context {
     }
 }
 
+struct PendingLink {
+    href: String,
+    text: String,
+    path: Option<String>,
+}
+
 struct Collector<'a> {
     body: NodeRef<'a, Node>,
     blocks: Vec<Block>,
@@ -457,6 +560,7 @@ struct Collector<'a> {
     buffer: String,
     buffer_offsets: Vec<usize>,
     images: HashMap<usize, String>,
+    links: Vec<PendingLink>,
 }
 
 impl<'a> Collector<'a> {
@@ -471,6 +575,7 @@ impl<'a> Collector<'a> {
             buffer: String::new(),
             buffer_offsets: Vec::new(),
             images: HashMap::new(),
+            links: Vec::new(),
         }
     }
 
@@ -559,6 +664,25 @@ impl<'a> Collector<'a> {
             "br" => {
                 self.push_synthetic(" ", context.source);
             }
+            "a" => {
+                let href = element
+                    .attr("href")
+                    .map(str::trim)
+                    .filter(|href| !href.is_empty() && !href.starts_with('#'));
+                if let Some(href) = href {
+                    let text = normalize(&text_content(node));
+                    if !text.is_empty() {
+                        self.links.push(PendingLink {
+                            href: href.to_string(),
+                            text,
+                            path: block_path(self.body, node),
+                        });
+                    }
+                }
+                for child in node.children() {
+                    self.walk(child, context);
+                }
+            }
             "img" => {
                 let alt = element.attr("alt").unwrap_or("").trim().to_string();
                 if let Some(src) = element
@@ -602,6 +726,7 @@ impl<'a> Collector<'a> {
                         _ => BlockKind::Heading3,
                     };
                     let source = self.source_for(node);
+                    self.collect_links(node, selector_for(self.body, node));
                     let (text, offsets) = normalize_and_index(&raw);
                     self.push_block(Block { kind, text }, source, offsets);
                 }
@@ -702,6 +827,7 @@ impl<'a> Collector<'a> {
                 let raw = text_content(node);
                 if !normalize(&raw).is_empty() {
                     let source = self.source_for(node);
+                    self.collect_links(node, selector_for(self.body, node));
                     let (text, offsets) = normalize_and_index(&raw);
                     self.push_block(
                         Block {
@@ -726,6 +852,32 @@ impl<'a> Collector<'a> {
                 for child in node.children() {
                     self.walk(child, context);
                 }
+            }
+        }
+    }
+
+    fn collect_links(&mut self, node: NodeRef<'_, Node>, path: Option<String>) {
+        for descendant in node.descendants() {
+            let Some(element) = descendant.value().as_element() else {
+                continue;
+            };
+            if element.name() != "a" {
+                continue;
+            }
+            let href = element
+                .attr("href")
+                .map(str::trim)
+                .filter(|href| !href.is_empty() && !href.starts_with('#'));
+            let Some(href) = href else {
+                continue;
+            };
+            let text = normalize(&text_content(descendant));
+            if !text.is_empty() {
+                self.links.push(PendingLink {
+                    href: href.to_string(),
+                    text,
+                    path: path.clone(),
+                });
             }
         }
     }
@@ -794,7 +946,39 @@ pub fn parse_markdown(markdown: &str) -> Article {
     }
     builder.flush();
     builder.flush_code();
-    builder.article
+    let links = markdown_links(&builder.links, &builder.article.blocks);
+    let mut article = builder.article;
+    article.links = links;
+    article
+}
+
+/// Assign pending Markdown links to the blocks that show their text, in
+/// reading order.
+fn markdown_links(
+    pending: &[(String, String)],
+    blocks: &[Block],
+) -> Vec<ArticleLink> {
+    let mut links = Vec::new();
+    let mut index = 0;
+    for (block_index, block) in blocks.iter().enumerate() {
+        let chars: Vec<char> = block.text.chars().collect();
+        let mut cursor = 0;
+        while index < pending.len() {
+            let (href, text) = &pending[index];
+            let Some(offset) = find_text(&chars, text, cursor) else {
+                break;
+            };
+            links.push(ArticleLink {
+                block: block_index,
+                offset,
+                text: text.clone(),
+                href: href.clone(),
+            });
+            cursor = offset + text.chars().count();
+            index += 1;
+        }
+    }
+    links
 }
 
 #[derive(Default)]
@@ -813,6 +997,8 @@ struct MarkdownBuilder {
     table: bool,
     table_row: Vec<String>,
     table_cell: Option<String>,
+    link: Option<(String, String)>,
+    links: Vec<(String, String)>,
 }
 
 impl MarkdownBuilder {
@@ -859,11 +1045,12 @@ impl MarkdownBuilder {
         self.offsets.clear();
         if kind == BlockKind::ListItem {
             let prefix = self.item_prefix;
-            let mut prefixed_offsets = Vec::with_capacity(
-                prefix.chars().count() + offsets.len(),
-            );
-            prefixed_offsets
-                .extend(std::iter::repeat_n(self.start, prefix.chars().count()));
+            let mut prefixed_offsets =
+                Vec::with_capacity(prefix.chars().count() + offsets.len());
+            prefixed_offsets.extend(std::iter::repeat_n(
+                self.start,
+                prefix.chars().count(),
+            ));
             prefixed_offsets.append(&mut offsets);
             text = format!("{prefix}{text}");
             offsets = prefixed_offsets;
@@ -879,12 +1066,10 @@ impl MarkdownBuilder {
             return;
         }
         self.article.blocks.push(Block { kind, text });
-        self.article
-            .markdown_sources
-            .push(Some(MarkdownSource {
-                start: self.start,
-                offsets,
-            }));
+        self.article.markdown_sources.push(Some(MarkdownSource {
+            start: self.start,
+            offsets,
+        }));
     }
 
     fn flush_code(&mut self) {
@@ -896,9 +1081,9 @@ impl MarkdownBuilder {
         let mut line_offsets = Vec::new();
         let mut first_line = true;
         let push_line = |line: &mut String,
-                             line_offsets: &mut Vec<usize>,
-                             first_line: &mut bool,
-                             article: &mut Article| {
+                         line_offsets: &mut Vec<usize>,
+                         first_line: &mut bool,
+                         article: &mut Article| {
             while line.ends_with(' ') || line.ends_with('\t') {
                 line.pop();
                 line_offsets.pop();
@@ -953,9 +1138,10 @@ impl MarkdownBuilder {
             start,
             offsets: vec![start; text.chars().count()],
         }));
-        self.article
-            .blocks
-            .push(Block { kind: BlockKind::Image, text });
+        self.article.blocks.push(Block {
+            kind: BlockKind::Image,
+            text,
+        });
     }
 
     fn flush_table_row(&mut self) {
@@ -1028,12 +1214,20 @@ impl MarkdownBuilder {
                 });
                 self.article.markdown_sources.push(None);
             }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                self.link = Some((dest_url.to_string(), String::new()));
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((href, text)) = self.link.take() {
+                    let text = normalize(&text);
+                    if !text.is_empty() {
+                        self.links.push((href, text));
+                    }
+                }
+            }
             Event::Start(Tag::Image { dest_url, .. }) => {
-                self.image = Some((
-                    dest_url.to_string(),
-                    String::new(),
-                    range.start,
-                ));
+                self.image =
+                    Some((dest_url.to_string(), String::new(), range.start));
             }
             Event::End(TagEnd::Image) => self.flush_image(),
             Event::Start(Tag::Table(_)) => self.table = true,
@@ -1055,9 +1249,22 @@ impl MarkdownBuilder {
                     }
                 }
             }
-            Event::Text(text) => self.on_text(&text, range.start),
-            Event::Code(text) => self.on_text(&text, range.start),
+            Event::Text(text) => {
+                if let Some((_, link)) = &mut self.link {
+                    link.push_str(&text);
+                }
+                self.on_text(&text, range.start);
+            }
+            Event::Code(text) => {
+                if let Some((_, link)) = &mut self.link {
+                    link.push_str(&text);
+                }
+                self.on_text(&text, range.start);
+            }
             Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, link)) = &mut self.link {
+                    link.push(' ');
+                }
                 if self.code.is_some() {
                     self.push_char('\n', range.start);
                 } else {
@@ -1235,33 +1442,38 @@ let x = 1;
         assert!(kinds.contains(&BlockKind::Quote));
         assert!(kinds.contains(&BlockKind::Code));
         assert!(kinds.contains(&BlockKind::Image));
-        assert!(!article
-            .blocks
-            .iter()
-            .any(|block| block.text.contains("Frontmatter")));
-        assert!(article
-            .blocks
-            .iter()
-            .any(|block| block.text == "A paragraph with bold text."));
-        assert!(article
-            .blocks
-            .iter()
-            .any(|block| block.kind == BlockKind::ListItem
-                && block.text == "• First item"));
+        assert!(
+            !article
+                .blocks
+                .iter()
+                .any(|block| block.text.contains("Frontmatter"))
+        );
+        assert!(
+            article
+                .blocks
+                .iter()
+                .any(|block| block.text == "A paragraph with bold text.")
+        );
+        assert!(
+            article
+                .blocks
+                .iter()
+                .any(|block| block.kind == BlockKind::ListItem
+                    && block.text == "• First item")
+        );
         let image = article
             .blocks
             .iter()
             .position(|block| block.kind == BlockKind::Image)
             .unwrap();
         assert_eq!(article.images[&image], "picture.jpg");
-        assert!(article
-            .blocks
-            .iter()
-            .any(|block| block.text.contains("a  ·  b")));
-        assert_eq!(
-            article.markdown_sources.len(),
-            article.blocks.len()
+        assert!(
+            article
+                .blocks
+                .iter()
+                .any(|block| block.text.contains("a  ·  b"))
         );
+        assert_eq!(article.markdown_sources.len(), article.blocks.len());
     }
 
     #[test]
@@ -1290,6 +1502,44 @@ let x = 1;
             .unwrap();
         let source = article.markdown_sources[item].as_ref().unwrap();
         assert_eq!(&markdown[source.start..source.start + 1], "-");
+    }
+
+    #[test]
+    fn collects_markdown_links() {
+        let article = parse_markdown(
+            "Read the [field guide](https://example.com/guide) and the [spec](https://example.com/spec).\n\nAnother [guide](https://example.com/guide2).\n",
+        );
+        let links = &article.links;
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0].text, "field guide");
+        assert_eq!(links[0].href, "https://example.com/guide");
+        assert_eq!(links[0].block, 0);
+        assert_eq!(links[0].offset, 9);
+        assert_eq!(links[1].offset, 29);
+        assert_eq!(links[1].text, "spec");
+        assert_eq!(links[2].block, 1);
+        assert_eq!(links[2].offset, 8);
+        assert_eq!(links[2].href, "https://example.com/guide2");
+    }
+
+    #[test]
+    fn collects_links_with_their_positions() {
+        let html = r#"<p>Before <a href="https://example.com/a">first</a> and <a href="/b">second</a>.</p>
+            <h2>A <a href="https://example.com/c">third</a></h2>
+            <ul><li>See <a href="https://x.test/">this</a></li></ul>"#;
+        let article = parse_article(html);
+        let links = &article.links;
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[0].block, 0);
+        assert_eq!(links[0].offset, 7);
+        assert_eq!(links[0].text, "first");
+        assert_eq!(links[0].href, "https://example.com/a");
+        assert_eq!(links[1].offset, 17);
+        assert_eq!(links[1].href, "/b");
+        assert_eq!(links[2].block, 1);
+        assert_eq!(links[2].offset, 2);
+        assert_eq!(links[3].offset, 6);
+        assert_eq!(links[3].text, "this");
     }
 
     #[test]

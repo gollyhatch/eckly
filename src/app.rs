@@ -881,8 +881,10 @@ impl Reader {
                     let from = from.max(marker).min(to);
                     let text: String = chars[from..to].iter().collect();
                     if !text.trim().is_empty() {
-                        chunks
-                            .push((BlockKind::ListItem, format!("{prefix}{text}")));
+                        chunks.push((
+                            BlockKind::ListItem,
+                            format!("{prefix}{text}"),
+                        ));
                     }
                 }
                 BlockKind::Heading1
@@ -963,7 +965,8 @@ impl Reader {
         }
         let html = self.html_article.as_ref()?;
         if let Some(text) = self.selected_plain_text() {
-            if let Some(selection) = annotation_selection_for_text(html, &text) {
+            if let Some(selection) = annotation_selection_for_text(html, &text)
+            {
                 return Some(selection);
             }
         }
@@ -981,8 +984,12 @@ impl Reader {
         let article = self.article.as_ref()?;
         let (start_block, start_char) = self.block_char(start)?;
         let (end_block, end_char) = self.block_char(end)?;
-        let start_snippet =
-            article_text_range(article, start_block, start_char, start_char + 80)?;
+        let start_snippet = article_text_range(
+            article,
+            start_block,
+            start_char,
+            start_char + 80,
+        )?;
         let end_snippet = article_text_range(
             article,
             end_block,
@@ -1092,6 +1099,22 @@ impl Reader {
     }
 
     /// Scroll to the first line of a block.
+    /// Index of the line that shows the text at `offset` in `block`.
+    pub fn link_line(&self, block: usize, offset: usize) -> usize {
+        self.lines
+            .iter()
+            .position(|line| {
+                line.block == Some(block)
+                    && line.range.as_ref().is_some_and(|range| {
+                        offset >= range.start && offset < range.end
+                    })
+            })
+            .or_else(|| {
+                self.lines.iter().position(|line| line.block == Some(block))
+            })
+            .unwrap_or(self.scroll)
+    }
+
     pub fn jump_to_block(&mut self, block: usize) -> bool {
         match self.lines.iter().position(|line| line.block == Some(block)) {
             Some(index) => {
@@ -1192,19 +1215,17 @@ impl Reader {
         }
         let article = self.article.as_ref()?;
         for (index, block) in article.blocks.iter().enumerate() {
-            let found = block
-                .text
-                .find(&needle)
-                .or_else(|| {
-                    block
-                        .text
-                        .to_lowercase()
-                        .find(&needle.to_lowercase())
-                });
+            let found = block.text.find(&needle).or_else(|| {
+                block.text.to_lowercase().find(&needle.to_lowercase())
+            });
             if let Some(byte) = found {
                 let start =
                     block.text[..byte.min(block.text.len())].chars().count();
-                return Some(vec![(index, start, start + needle.chars().count())]);
+                return Some(vec![(
+                    index,
+                    start,
+                    start + needle.chars().count(),
+                )]);
             }
         }
         None
@@ -1301,6 +1322,43 @@ pub enum Modal {
     Input(InputModal),
     ThemePicker(ThemePicker),
     Annotations(AnnotationsModal),
+    Links(LinksModal),
+}
+
+/// A link from the article, ready to open in a browser.
+#[derive(Debug, Clone)]
+pub struct ReaderLink {
+    pub text: String,
+    pub href: String,
+    /// Line in the article, used to pre-select the closest link.
+    pub line: usize,
+}
+
+#[derive(Debug)]
+pub struct LinksModal {
+    pub links: Vec<ReaderLink>,
+    pub selected: usize,
+    pub filter: TextInput,
+}
+
+impl LinksModal {
+    fn matches(&self, link: &ReaderLink) -> bool {
+        let query = self.filter.value.trim().to_lowercase();
+        query.is_empty()
+            || link.text.to_lowercase().contains(&query)
+            || link.href.to_lowercase().contains(&query)
+    }
+
+    pub fn visible(&self) -> Vec<&ReaderLink> {
+        self.links
+            .iter()
+            .filter(|link| self.matches(link))
+            .collect()
+    }
+
+    pub fn selected_link(&self) -> Option<&ReaderLink> {
+        self.visible().get(self.selected).copied()
+    }
 }
 
 #[derive(Debug)]
@@ -1938,6 +1996,53 @@ impl App {
                     self.modal = Some(Modal::Annotations(annotations));
                 }
             }
+            Modal::Links(mut links) => {
+                let count = links.visible().len();
+                let mut close = false;
+                match key.code {
+                    KeyCode::Esc => close = true,
+                    KeyCode::Enter => {
+                        if let Some(href) =
+                            links.selected_link().map(|link| link.href.clone())
+                        {
+                            close = true;
+                            if let Err(err) =
+                                open_url(&self.config.browser, &href)
+                            {
+                                self.toast_error(format!(
+                                    "Could not open browser: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    KeyCode::Down => {
+                        if count > 0 {
+                            links.selected =
+                                (links.selected + 1).min(count - 1);
+                        }
+                    }
+                    KeyCode::Up => {
+                        links.selected = links.selected.saturating_sub(1);
+                    }
+                    KeyCode::PageDown => {
+                        if count > 0 {
+                            links.selected =
+                                (links.selected + 10).min(count - 1);
+                        }
+                    }
+                    KeyCode::PageUp => {
+                        links.selected = links.selected.saturating_sub(10);
+                    }
+                    _ => {
+                        if links.filter.handle_edit_key(&key) {
+                            links.selected = 0;
+                        }
+                    }
+                }
+                if !close {
+                    self.modal = Some(Modal::Links(links));
+                }
+            }
             Modal::ThemePicker(mut picker) => {
                 let themes = crate::ui::theme::all();
                 let len = themes.len().max(1);
@@ -2568,6 +2673,7 @@ impl App {
             KeyCode::Char('A') => self.toggle_reader_alignment(),
             KeyCode::Char('s') => self.toggle_speed_reading(),
             KeyCode::Char('H') => self.open_annotations(),
+            KeyCode::Char('L') => self.open_links(),
             KeyCode::Char('D') => self.confirm_delete(),
             KeyCode::Char('/') => self.open_reader_search(),
             KeyCode::Char('n') => {
@@ -3148,10 +3254,7 @@ impl App {
         let tx = self.tx.clone();
         let cache_dir =
             self.cache.as_ref().map(|cache| cache.dir().to_path_buf());
-        let loaded = self
-            .reader
-            .as_ref()
-            .map(|reader| reader.bookmark.clone());
+        let loaded = self.reader.as_ref().map(|reader| reader.bookmark.clone());
         tokio::spawn(async move {
             let Some(bookmark) = loaded else {
                 return;
@@ -3704,10 +3807,8 @@ impl App {
     }
 
     fn copy_selection_markdown(&mut self) {
-        let Some(markdown) = self
-            .reader
-            .as_ref()
-            .and_then(Reader::selection_markdown)
+        let Some(markdown) =
+            self.reader.as_ref().and_then(Reader::selection_markdown)
         else {
             self.toast_error("No selection to copy");
             return;
@@ -3743,9 +3844,8 @@ impl App {
         text: String,
     ) -> std::result::Result<(), String> {
         if self.clipboard.is_none() {
-            self.clipboard = Some(
-                arboard::Clipboard::new().map_err(|err| err.to_string())?,
-            );
+            self.clipboard =
+                Some(arboard::Clipboard::new().map_err(|err| err.to_string())?);
         }
         let Some(clipboard) = self.clipboard.as_mut() else {
             return Err("clipboard unavailable".into());
@@ -3759,9 +3859,10 @@ impl App {
         }
         if self.filter == Filter::Highlights {
             let index = self.list_state.selected()?;
-            return self.highlights.get(index).map(|item| {
-                item.bookmark_url.clone()
-            });
+            return self
+                .highlights
+                .get(index)
+                .map(|item| item.bookmark_url.clone());
         }
         self.selected_bookmark().map(|bookmark| bookmark.url)
     }
@@ -4166,6 +4267,45 @@ impl App {
         if let Err(err) = open_url(&self.config.browser, &bookmark.url) {
             self.toast_error(format!("Could not open browser: {err}"));
         }
+    }
+
+    fn open_links(&mut self) {
+        let Some(reader) = &self.reader else {
+            return;
+        };
+        let Some(article) = &reader.article else {
+            self.toast_info("This bookmark has no article text");
+            return;
+        };
+        let base = url::Url::parse(&reader.bookmark.url).ok();
+        let scroll = reader.scroll;
+        let mut links = Vec::new();
+        for link in &article.links {
+            let Some(href) = resolve_url(base.as_ref(), &link.href) else {
+                continue;
+            };
+            let line = reader.link_line(link.block, link.offset);
+            links.push(ReaderLink {
+                text: link.text.clone(),
+                href,
+                line,
+            });
+        }
+        if links.is_empty() {
+            self.toast_info("This bookmark has no links");
+            return;
+        }
+        let selected = links
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, link)| link.line.abs_diff(scroll))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        self.modal = Some(Modal::Links(LinksModal {
+            links,
+            selected,
+            filter: TextInput::new(""),
+        }));
     }
 
     fn open_new_bookmark(&mut self) {
@@ -4973,8 +5113,8 @@ impl App {
                                     strip_markdown_frontmatter(&markdown);
                                 if let Some(reader) = &mut self.reader {
                                     reader.markdown = Some(body.to_string());
-                                    reader.html_article =
-                                        cached_html.map(|html| parse_article(&html));
+                                    reader.html_article = cached_html
+                                        .map(|html| parse_article(&html));
                                     reader.set_article(parse_markdown(body));
                                 }
                                 self.toast_info(
@@ -5972,11 +6112,8 @@ fn annotation_selection_for_text(
             .get(start_char)
             .copied()
             .unwrap_or_else(|| source.offsets.last().copied().unwrap_or(0));
-        let end_offset = source
-            .offsets
-            .get(end_char)
-            .copied()
-            .unwrap_or(source.len);
+        let end_offset =
+            source.offsets.get(end_char).copied().unwrap_or(source.len);
         if start_offset >= end_offset {
             return None;
         }
@@ -5996,8 +6133,7 @@ fn article_text_range(
     from: usize,
     to: usize,
 ) -> Option<String> {
-    let chars: Vec<char> =
-        article.blocks.get(block)?.text.chars().collect();
+    let chars: Vec<char> = article.blocks.get(block)?.text.chars().collect();
     let from = from.min(chars.len());
     let to = to.min(chars.len());
     Some(chars[from..to].iter().collect())
@@ -6077,6 +6213,20 @@ fn parse_labels(value: &str) -> Vec<String> {
     labels
 }
 
+/// Absolute http(s) URL for a link target, resolved against the bookmark URL
+/// when the target is relative. Other schemes are dropped.
+fn resolve_url(base: Option<&url::Url>, href: &str) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(href) {
+        return matches!(url.scheme(), "http" | "https")
+            .then(|| url.to_string());
+    }
+    let url = base?.join(href).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| url.to_string())
+}
 /// Position of an annotation selector in the article: `p[2]` or
 /// `section[1]/ul[1]/li[3]`. `None` for an empty or malformed selector.
 fn selector_position(selector: &str) -> Option<Vec<(String, usize)>> {
@@ -7181,7 +7331,7 @@ mod tests {
             word_count: 2,
             ..Default::default()
         };
-        cache.upsert_bookmarks(&[bookmark.clone()]);
+        cache.upsert_bookmarks(std::slice::from_ref(&bookmark));
         Cache::write_markdown_to_dir(&dir, "bm", "# Cached\n").unwrap();
         Cache::write_article_to_dir(&dir, "bm", "<h1>Cached</h1>").unwrap();
         cache.set_content("bm", crate::cache::content_signature(&bookmark));
@@ -7267,10 +7417,7 @@ mod tests {
             cursor: TextPos { line: 0, offset: 7 },
             anchor: Some(TextPos { line: 0, offset: 0 }),
         });
-        assert_eq!(
-            reader.selection_markdown().as_deref(),
-            Some("# Heading")
-        );
+        assert_eq!(reader.selection_markdown().as_deref(), Some("# Heading"));
 
         let line = reader
             .lines
@@ -7753,6 +7900,100 @@ let y = 2;</code></pre>"#,
         assert!(reader.error.is_none());
         assert!(!reader.lines.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_link_targets() {
+        let base = url::Url::parse("https://example.com/a/b").unwrap();
+        assert_eq!(
+            resolve_url(Some(&base), "https://x.test/y").as_deref(),
+            Some("https://x.test/y")
+        );
+        assert_eq!(
+            resolve_url(Some(&base), "/c").as_deref(),
+            Some("https://example.com/c")
+        );
+        assert_eq!(
+            resolve_url(Some(&base), "d").as_deref(),
+            Some("https://example.com/a/d")
+        );
+        assert_eq!(resolve_url(Some(&base), "mailto:x@y.z"), None);
+        assert_eq!(resolve_url(None, "/c"), None);
+        assert_eq!(resolve_url(Some(&base), "  "), None);
+    }
+
+    #[test]
+    fn links_modal_preselects_the_closest_link() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::with_cache(
+            Config::default(),
+            PathBuf::from("/tmp/eckly-test"),
+            tx,
+            None,
+            true,
+        );
+        app.screen = Screen::Main;
+
+        let mut html = String::new();
+        for index in 1..=12 {
+            match index {
+                2 => html.push_str(
+                    "<p>one <a href=\"/one\">first link</a></p>",
+                ),
+                6 => html.push_str(
+                    "<p>middle <a href=\"https://other.test/middle\">middle link</a></p>",
+                ),
+                10 => html.push_str(
+                    "<p>last <a href=\"https://other.test/last\">last link</a></p>",
+                ),
+                _ => html.push_str(&format!("<p>paragraph {index}</p>")),
+            }
+        }
+        let mut reader = Reader::new(
+            Bookmark {
+                id: "b1".into(),
+                url: "https://example.com/article".into(),
+                title: Some("Article".into()),
+                has_article: true,
+                ..Default::default()
+            },
+            false,
+            0,
+            false,
+        );
+        reader.set_article(parse_article(&html));
+        let middle_line = reader
+            .lines
+            .iter()
+            .position(|line| line.text.contains("middle link"))
+            .unwrap();
+        reader.viewport = 10;
+        reader.jump_to(middle_line);
+        app.reader = Some(reader);
+
+        app.open_links();
+
+        let Modal::Links(links) = app.modal.as_ref().unwrap() else {
+            panic!("links modal expected");
+        };
+        assert_eq!(links.links.len(), 3);
+        assert_eq!(links.links[0].href, "https://example.com/one");
+        assert_eq!(links.links[1].text, "middle link");
+        assert_eq!(links.links[1].href, "https://other.test/middle");
+        assert_eq!(links.selected, 1);
+
+        for ch in "last".chars() {
+            app.handle_modal_key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            ));
+        }
+        let Modal::Links(links) = app.modal.as_ref().unwrap() else {
+            panic!("links modal expected");
+        };
+        assert_eq!(links.visible().len(), 1);
+        assert_eq!(links.visible()[0].href, "https://other.test/last");
+        assert_eq!(links.selected, 0);
     }
 
     #[test]
@@ -8794,10 +9035,7 @@ let y = 2;</code></pre>"#,
         assert!(!app.loading_list);
         assert_eq!(app.bookmarks.len(), 1);
         assert_eq!(app.bookmarks[0].id, "new");
-        assert_eq!(
-            app.cache.as_ref().unwrap().last_sync(),
-            Some(watermark)
-        );
+        assert_eq!(app.cache.as_ref().unwrap().last_sync(), Some(watermark));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8968,7 +9206,10 @@ let y = 2;</code></pre>"#,
         let captured = dir.join(format!("eckly-browser-{unique}.txt"));
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n", captured.display()),
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\n",
+                captured.display()
+            ),
         )
         .unwrap();
         let mut permissions = std::fs::metadata(&script).unwrap().permissions();
