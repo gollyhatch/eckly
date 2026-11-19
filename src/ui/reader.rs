@@ -250,6 +250,29 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     }
                 }
             }
+            let mut links_by_block: std::collections::HashMap<
+                usize,
+                Vec<(usize, usize)>,
+            > = std::collections::HashMap::new();
+            if let Some(article) = &reader.article {
+                for link in &article.links {
+                    let length = link.text.chars().count();
+                    if length == 0 {
+                        continue;
+                    }
+                    links_by_block
+                        .entry(link.block)
+                        .or_default()
+                        .push((link.offset, link.offset + length));
+                }
+            }
+            let link_style = Style::new()
+                .fg(link_color())
+                .add_modifier(Modifier::UNDERLINED);
+            let search_style = Style::new()
+                .fg(theme::bg_base())
+                .bg(theme::accent_alt())
+                .add_modifier(Modifier::BOLD);
             let bounds = reader.selected_bounds();
             let selection_style = Style::new()
                 .bg(theme::bg_selected())
@@ -285,6 +308,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                                         end - range.start,
                                         Style::new().fg(*color),
                                     ));
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(range), Some(block)) =
+                        (&line.range, line.block)
+                    {
+                        if let Some(links) = links_by_block.get(&block) {
+                            for (from, to) in links {
+                                let start = (*from).max(range.start);
+                                let end = (*to).min(range.end);
+                                if start < end {
+                                    styles.push((
+                                        start - range.start,
+                                        end - range.start,
+                                        link_style,
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(query) = reader
+                            .search_query
+                            .as_deref()
+                            .filter(|query| !query.is_empty())
+                        {
+                            let indent = indent_chars(&line.text, line.indent);
+                            for (from, to) in search_ranges(&line.text, query) {
+                                let from = from.saturating_sub(indent);
+                                let to = to.saturating_sub(indent);
+                                if from < to {
+                                    styles.push((from, to, search_style));
                                 }
                             }
                         }
@@ -511,6 +565,32 @@ fn rgb(color: Color) -> (u8, u8, u8) {
         Color::Rgb(r, g, b) => (r, g, b),
         _ => (0, 0, 0),
     }
+}
+
+/// Link color: the theme link color softened toward the background.
+pub(crate) fn link_color() -> Color {
+    blend(theme::link(), theme::bg_base(), 0.4)
+}
+
+/// Case-insensitive matches of `query` in `text`, as character ranges.
+fn search_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let needle = query.to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while let Some(found) = lower[start..].find(&needle) {
+        let from = start + found;
+        let to = from + needle.len();
+        ranges.push((text[..from].chars().count(), text[..to].chars().count()));
+        start = to;
+        if start >= lower.len() {
+            break;
+        }
+    }
+    ranges
 }
 
 fn block_style(kind: Option<BlockKind>) -> Style {
@@ -745,4 +825,20 @@ fn centered(frame: &mut Frame, area: Rect, lines: &[Line<'static>]) {
         Paragraph::new(lines.to_vec()).alignment(Alignment::Center),
         Rect::new(area.x, y, area.width, height.min(area.height)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_all_case_insensitive_search_matches() {
+        assert_eq!(
+            search_ranges("alpha beta ALPHA", "alpha"),
+            vec![(0, 5), (11, 16)]
+        );
+        assert_eq!(search_ranges("abc", "zzz"), Vec::new());
+        assert_eq!(search_ranges("abc", ""), Vec::new());
+        assert_eq!(search_ranges("aaaa", "aa"), vec![(0, 2), (2, 4)]);
+    }
 }

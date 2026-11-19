@@ -7923,6 +7923,79 @@ let y = 2;</code></pre>"#,
     }
 
     #[test]
+    fn article_links_are_highlighted() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::with_cache(
+            Config::default(),
+            PathBuf::from("/tmp/eckly-test"),
+            tx,
+            None,
+            true,
+        );
+        app.screen = Screen::Main;
+
+        let mut reader = Reader::new(
+            Bookmark {
+                id: "b1".into(),
+                url: "https://example.com/".into(),
+                title: Some("Article".into()),
+                has_article: true,
+                ..Default::default()
+            },
+            false,
+            0,
+            false,
+        );
+        reader.set_article(parse_article(
+            "<p>Before <a href=\"https://example.com/x\">linked text</a> after</p>",
+        ));
+        app.reader = Some(reader);
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let locate = |buffer: &ratatui::buffer::Buffer, word: &str| {
+            (0..buffer.area.height).find_map(|y| {
+                let row: String = (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect();
+                row.find(word)
+                    .map(|byte| (row[..byte].chars().count() as u16, y))
+            })
+        };
+
+        let (x, y) = locate(buffer, "linked text").unwrap();
+        for offset in 0..11 {
+            let cell = &buffer[(x + offset, y)];
+            assert_eq!(cell.fg, crate::ui::link_color());
+            assert_ne!(cell.fg, crate::ui::theme::link());
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+        }
+        assert!(!buffer[(x - 2, y)].modifier.contains(Modifier::UNDERLINED));
+        assert!(!buffer[(x + 12, y)].modifier.contains(Modifier::UNDERLINED));
+
+        // A search match on a line with a link still stands out.
+        app.reader.as_mut().unwrap().search_query = Some("linked".into());
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let (x, y) = locate(buffer, "linked text").unwrap();
+        for offset in 0..6 {
+            assert_eq!(
+                buffer[(x + offset, y)].bg,
+                crate::ui::theme::accent_alt()
+            );
+        }
+    }
+
+    #[test]
     fn links_modal_preselects_the_closest_link() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut app = App::with_cache(

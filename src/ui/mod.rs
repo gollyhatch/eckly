@@ -5,6 +5,9 @@ mod setup;
 mod sidebar;
 pub mod theme;
 
+#[cfg(test)]
+pub(crate) use reader::link_color;
+
 use chrono::{DateTime, Utc};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};

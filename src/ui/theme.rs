@@ -13,6 +13,7 @@ struct Colors {
     faint: Color,
     accent: Color,
     accent_alt: Color,
+    link: Color,
     green: Color,
     red: Color,
     purple: Color,
@@ -34,6 +35,7 @@ impl Colors {
             faint: color(tokens::TEXT_MUTED),
             accent: color(tokens::ACCENT_PRIMARY),
             accent_alt: color(tokens::WARNING),
+            link: color(tokens::INFO),
             green: color(tokens::SUCCESS),
             red: color(tokens::ERROR),
             purple: color(tokens::ACCENT_TERTIARY),
@@ -158,6 +160,10 @@ pub fn accent() -> Color {
 
 pub fn accent_alt() -> Color {
     colors().accent_alt
+}
+
+pub fn link() -> Color {
+    colors().link
 }
 
 pub fn green() -> Color {
